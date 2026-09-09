@@ -11,8 +11,10 @@ session_start();
 require_once 'email-config.php';
 
 /**
- * Mirror this enquiry into the DAS central leads inbox (dasandpartnersengineering.com).
- * Best-effort and time-boxed so it never blocks or breaks the visitor's submission.
+ * Send this enquiry to the DAS central leads inbox (dasandpartnersengineering.com).
+ * This is the authoritative destination, not a mirror: the caller MUST surface a
+ * failure to the visitor rather than reporting success for a lead that never landed.
+ * Returns true only on a 2xx response from /api/contact.
  */
 if (!function_exists('das_forward_central')) {
     function das_forward_central(array $fields) {
@@ -32,13 +34,21 @@ if (!function_exists('das_forward_central')) {
                     CURLOPT_CONNECTTIMEOUT => 5,
                 ]);
                 curl_exec($ch);
+                $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
                 curl_close($ch);
-            } else {
-                @file_get_contents($endpoint, false, stream_context_create([
-                    'http' => ['method' => 'POST', 'header' => "Content-Type: application/json\r\n", 'content' => $payload, 'timeout' => 4],
-                ]));
+                return ($code >= 200 && $code < 300);
             }
-        } catch (Throwable $e) { /* best-effort; ignore */ }
+            $resp = @file_get_contents($endpoint, false, stream_context_create([
+                'http' => ['method' => 'POST', 'header' => "Content-Type: application/json\r\n", 'content' => $payload, 'timeout' => 8, 'ignore_errors' => true],
+            ]));
+            if (isset($http_response_header[0]) && preg_match('/\s(\d{3})\s/', $http_response_header[0], $m)) {
+                $c = (int) $m[1];
+                return ($c >= 200 && $c < 300);
+            }
+            return ($resp !== false);
+        } catch (Throwable $e) {
+            return false;
+        }
     }
 }
 
@@ -190,8 +200,8 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
             // Save message to JSON file for admin panel
             save_message_to_file($name, $email, $phone, $service, $message);
 
-            // Mirror to the DAS central leads inbox (best-effort)
-            das_forward_central([
+            // Send to the DAS central leads inbox (authoritative destination)
+            $central_ok = das_forward_central([
                 'source'    => 'sharjah-approval',
                 'form_type' => 'contact',
                 'name'      => $name,
@@ -269,9 +279,13 @@ Website: https://sharjahapproval.com
                     mail($email, $customer_subject, $customer_body, $customer_headers);
                 }
 
-                // Redirect to thank you page
-                header("Location: thank-you.html?success=1");
-                exit();
+                // Only confirm to the visitor once the enquiry actually landed in the
+                // DAS central admin panel; otherwise report failure so it can be retried.
+                if ($central_ok) {
+                    header("Location: thank-you.html?success=1");
+                    exit();
+                }
+                $errors[] = "We could not submit your enquiry right now. Please try again in a moment.";
             } else {
                 $errors[] = "Failed to send email. Please try again or contact us directly at " . ADMIN_EMAIL;
             }
